@@ -6,6 +6,21 @@ The purpose of this extension is to give a pi session the live web: search it,
 read the pages it finds, and ask it questions whose answers carry a probability
 rather than prose.
 
+## TOC
+
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Tools](#tools)
+  - [web_search — search the web](#web_search--search-the-web)
+  - [fetch_page — extract page contents](#fetch_page--extract-page-contents)
+  - [web_decide — ask typed questions about search results](#web_decide--ask-typed-questions-about-search-results)
+- [Structured output](#structured-output)
+- [Usage](#usage)
+- [How It Works](#how-it-works)
+  - [Why the free path works](#why-the-free-path-works)
+  - [Why fetch_page exists](#why-fetch_page-exists)
+- [Development](#development)
+
 ## Installation
 
 Install by pointing pi at a local copy of this repo. This works fully offline and
@@ -277,18 +292,12 @@ false }`); reading a page is what `fetch_page` is for. `web_decide` asks for
 highlights, because the answers are drawn from the highlights of the top results
 and those same excerpts are the evidence the caller needs to judge the answer.
 
-### Changing dependencies needs a restart
-
-Pi loads an extension's dependencies into its own process. Node keeps a loaded
-module for the life of that process, so **reloading extensions does not pick up
-a new dependency version** — the old module stays in memory. After changing
-`package.json`, run `npm install` and **restart pi**, not just `/reload`.
-
-The failure this avoids is quiet: an extension built against exa-js 2.x sends
-`contents` as an object, and exa-js 1.x passed that option straight through to
-the API, which rejects a boolean there. The symptom was a `400` on
-`web_search` only — `web_decide` still worked, because it sends an object the
-API accepts either way.
+> ⚠️ **Warning** - Changing dependencies needs a restart, not a reload. Pi loads
+> an extension's dependencies into its own process, and Node keeps a loaded
+> module for the life of that process, so `/reload` keeps running the old
+> version. After changing `package.json`, run `npm install` and restart pi. The
+> failure this causes is quiet; see "Ask for no contents with an object, never a
+> boolean" in `planning/exa-decisions-support.md`.
 
 ### Why the free path works
 
@@ -316,4 +325,4 @@ npm run smoke         # calls the live Exa API; needs EXA_API_KEY
 
 `npm run smoke` runs `smoke-test.ts` under Node's type stripping (Node 22.18+)
 and exercises the tools against the live API: `node smoke-test.ts web_decide`,
-`web_search`, `fetch_page`, or `validate` (the request validator).
+`batch`, `web_search`, `fetch_page`, or `validate` (the request validator).

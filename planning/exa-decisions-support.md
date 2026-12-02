@@ -2,10 +2,14 @@
 
 ## Status: Implemented (2026-12-02)
 
-Exa shipped Decisions in December 2026: a `decisions` parameter on the Search API
-that answers typed questions about the search results with probabilities. This
-document records the design decisions behind the extension's support for it, and
+The purpose of this document is to record the design decisions behind the
+extension's support for Exa Decisions — a `decisions` parameter on the Search API
+that answers typed questions about the search results with probabilities — and
 the SDK upgrade that made it possible.
+
+This is important because several choices here look arbitrary from the code
+alone (a separate tool, an object where the SDK documents a boolean, a cap on
+subjects), and the reasoning is what keeps the next change from undoing them.
 
 ## Context
 

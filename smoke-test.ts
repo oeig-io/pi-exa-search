@@ -1,4 +1,12 @@
-// Temporary smoke test: exercise the registered tools against the live Exa API.
+// Smoke test: exercise the registered tools against the live Exa API.
+// Run with `npm run smoke -- <mode>`; modes: web_decide, batch, web_search,
+// fetch_page, validate. Needs EXA_API_KEY in the environment.
+//
+// The batch mode asks the same questions about two Exa products, so the answers
+// must separate them: each subject should score high on its own question and
+// low on the other's. Live subjects are limited to the vendor under test — a
+// placeholder name is no use against the live web, which finds whatever real
+// company carries it.
 import extension from "./index.ts";
 
 const tools: Record<string, any> = {};
@@ -50,17 +58,28 @@ if (which === "web_decide") {
 		{
 			subjects: [
 				{
-					id: "exa",
-					query: "Exa (https://exa.ai) search API company",
-					decisionPrompt: "Answer about Exa, the company at https://exa.ai.",
+					id: "search",
+					query: "Exa Search API documentation (https://exa.ai/docs)",
+					decisionPrompt: "Answer about the Exa Search API, documented at https://exa.ai/docs.",
 				},
 				{
-					id: "litellm",
-					query: "LiteLLM (https://litellm.ai) company",
-					decisionPrompt: "Answer about LiteLLM, the company at https://litellm.ai.",
+					id: "websets",
+					query: "Exa Websets product (https://exa.ai/websets)",
+					decisionPrompt: "Answer about Exa Websets, the product at https://exa.ai/websets.",
 				},
 			],
-			questions,
+			questions: [
+				{
+					name: "is_search_endpoint",
+					type: "noul",
+					instructions: "Is the subject a search endpoint that returns ranked results for one query?",
+				},
+				{
+					name: "is_dataset_builder",
+					type: "noul",
+					instructions: "Is the subject a product that builds a list or dataset of entities matching criteria?",
+				},
+			],
 			numResults: 3,
 		},
 		undefined,

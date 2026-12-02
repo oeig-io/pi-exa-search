@@ -422,7 +422,7 @@ function parseExaTextContents(text: string): ContentResultItem[] {
 	}
 
 	// Fall back to parsing the readable text block(s). MediaWiki-style responses
-	// emit a "title / URL: / page chrome" header followed by a blank line and the
+	// emit a "title / URL / page chrome" header followed by a blank line and the
 	// actual content (which may itself start with a `# Heading` and contains no
 	// repeated URL). Older responses (and the web_search tool) emit one
 	// `Title: / URL: / Content:` block per result.
@@ -1013,8 +1013,7 @@ const fetchPageTool = defineTool({
 			// The SearchResult<T> conditional type from the SDK does not surface
 			// the contents-derived fields (highlights, summary) when the options
 			// object includes `| undefined`; the data is present at runtime, so
-			// access them via a narrow cast. This matches the pattern used for
-			// `snippet` in web_search above.
+			// access them via a narrow cast.
 			results = (response.results ?? []).map((r) => ({
 				title: r.title ?? r.url ?? "Untitled",
 				url: r.url ?? "",
