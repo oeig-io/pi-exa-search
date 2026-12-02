@@ -35,7 +35,7 @@ Code that changed with it:
 
 | Area | Change |
 |------|--------|
-| `web_search` | Sends `contents: false` — the tool returns titles and URLs, and `fetch_page` is what reads a page. 2.x returns full text by default, which would bill content the tool never shows. |
+| `web_search` | Sends `contents: { highlights: false }` — the tool returns titles and URLs, and `fetch_page` is what reads a page. 2.x returns full text by default, which would bill content the tool never shows. |
 | `web_search` | Dropped the `snippet` mapping: neither SDK version puts a `snippet` on a search result, so it always resolved to `undefined`. |
 | `web_search` | Added `objective`, passed to the SDK and to the hosted MCP tool. |
 | `fetch_page` | Same shape as before, now with `signal` on the request. |
@@ -89,7 +89,28 @@ asks for highlights and the response carries them back. The caller can check an
 answer against the excerpt it came from, and a refusal is legible as "these
 results do not say".
 
-## Files changed
+## Decision 7: Ask for no contents with an object, never a boolean
+
+exa-js 2.x documents `contents: false` for a titles-and-URLs-only search, and
+implements it by deleting the field before sending. The API itself rejects a
+boolean there — it wants an object — so the instruction only works through the
+2.x SDK. Under 1.x, `search()` sent its options straight through, and a
+`contents: false` became a `400`:
+
+```
+Invalid request body | Validation error: Invalid input: expected object, received boolean at "contents"
+```
+
+That is what a pi session running the old module in memory produced after the
+upgrade: `web_search` failed, `web_decide` worked (it sends an object), and
+nothing said a dependency was stale — pi keeps a loaded module for the life of
+the process, so `/reload` did not pick up the new version.
+
+The tool therefore asks for no contents with `contents: { highlights: false }`:
+an object every SDK version passes through untouched, the same metadata-only
+result, and the same price as omitting the field.
+
+
 
 | File | Change |
 |------|--------|

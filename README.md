@@ -204,10 +204,23 @@ When the LLM calls one of the tools:
 4. Formats results as markdown and returns them to the LLM. The `details.via`
    field reports which path was used (`sdk` or `mcp-free`).
 
-`web_search` asks the API for titles and URLs only (`contents: false`); reading a
-page is what `fetch_page` is for. `web_decide` asks for highlights, because the
-answers are drawn from the highlights of the top results and those same excerpts
-are the evidence the caller needs to judge the answer.
+`web_search` asks the API for titles and URLs only (`contents: { highlights:
+false }`); reading a page is what `fetch_page` is for. `web_decide` asks for
+highlights, because the answers are drawn from the highlights of the top results
+and those same excerpts are the evidence the caller needs to judge the answer.
+
+### Changing dependencies needs a restart
+
+Pi loads an extension's dependencies into its own process. Node keeps a loaded
+module for the life of that process, so **reloading extensions does not pick up
+a new dependency version** — the old module stays in memory. After changing
+`package.json`, run `npm install` and **restart pi**, not just `/reload`.
+
+The failure this avoids is quiet: an extension built against exa-js 2.x sends
+`contents` as an object, and exa-js 1.x passed that option straight through to
+the API, which rejects a boolean there. The symptom was a `400` on
+`web_search` only — `web_decide` still worked, because it sends an object the
+API accepts either way.
 
 ### Why the free path works
 

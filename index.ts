@@ -1,5 +1,5 @@
 import Exa from "exa-js";
-import type { DecisionAnswer, Decisions, DecisionQuestion } from "exa-js";
+import type { ContentsOptions, DecisionAnswer, Decisions, DecisionQuestion } from "exa-js";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -21,6 +21,17 @@ type ExaCategory =
 	| "personal site"
 	| "financial report"
 	| "people";
+
+/**
+ * A search that returns titles and URLs only.
+ *
+ * The API reads a false flag on a contents option as "not this one", but the
+ * SDK's types model only `true` or the option object, and the SDK's own
+ * `contents: false` works only because exa-js 2.x strips the boolean before
+ * sending it — the API rejects a boolean there. An object with a false flag is
+ * the one shape every SDK version passes through untouched, at the same price.
+ */
+const NO_CONTENTS = { highlights: false } as unknown as ContentsOptions;
 
 interface SearchResultItem {
 	title: string;
@@ -601,7 +612,7 @@ const searchTool = defineTool({
 		const filtersIgnored = !apiKey && filterParamsUsed;
 
 		if (apiKey) {
-			// Authenticated path via the official SDK. `contents: false` keeps the
+			// Authenticated path via the official SDK. NO_CONTENTS keeps the
 			// request to titles and URLs; fetch_page reads the pages themselves.
 			const exa = new Exa(apiKey);
 			const common = {
@@ -617,12 +628,12 @@ const searchTool = defineTool({
 				params.type === "deep"
 					? await exa.search(
 							params.query,
-							{ ...common, type: "deep", contents: false },
+							{ ...common, type: "deep", contents: NO_CONTENTS },
 							{ signal },
 						)
 					: await exa.search(
 							params.query,
-							{ ...common, type: params.type ?? "auto", contents: false },
+							{ ...common, type: params.type ?? "auto", contents: NO_CONTENTS },
 							{ signal },
 						);
 			results = (result.results ?? []).map((r) => ({
