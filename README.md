@@ -108,12 +108,20 @@ triage a claim, verify an application, score a fit — rather than a fact to loo
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| query | string | Yes | - | The search query that gathers the evidence the questions are answered from |
+| query | string | One of | - | The search query that gathers the evidence the questions are answered from |
+| subjects | object[] | One of | - | Ask the same questions of several subjects: `{ id, query, decisionPrompt? }`, up to 10 |
 | questions | object[] | Yes | - | 1 to 100 questions, each with a name, a type, and instructions |
 | decisionPrompt | string | No | - | Guidance applied to every question — which subject the questions are about, which sources count as evidence |
-| numResults | number | No | 5 | Results the answers are drawn from (max: 20) |
+| numResults | number | No | 5 | Results the answers are drawn from, per subject (max: 20) |
 | type | string | No | "auto" | "auto", "lite", "deep", "keyword", "neural", or "hybrid" |
 | domains, excludeDomains, startDate, endDate, category | | No | - | Same filters as `web_search` |
+
+Give either `query` (one subject) or `subjects` (several), never both. A subject's
+own `decisionPrompt` overrides the shared one — that is where to name the subject
+when two of them share a name.
+
+Each subject is its own search, so a batch of ten costs ten searches. The answer
+reports the total.
 
 Each question in `questions` carries:
 
@@ -170,8 +178,67 @@ Example question set:
 }
 ```
 
+The same questions about several subjects in one call:
+
+```jsonc
+{
+  "subjects": [
+    { "id": "acme", "query": "ACME Payments (https://acme.example.com) company",
+      "decisionPrompt": "Answer about ACME Payments, the company at https://acme.example.com." },
+    { "id": "globex", "query": "Globex Corporation (https://globex.example.com) company",
+      "decisionPrompt": "Answer about Globex Corporation, the company at https://globex.example.com." }
+  ],
+  "questions": [ /* the same question set for every subject */ ]
+}
+```
+
+One subject failing does not sink the batch: that subject carries its error, the
+others still answer.
+
 Decisions cost nothing beyond the price of the search they ride on. See the
 [Exa Decisions docs](https://exa.ai/docs/search/decisions.md).
+
+## Structured output
+
+Every tool declares an `outputSchema` and sets `structuredContent` on every path,
+so a programmatic caller receives data instead of the rendered text:
+
+- **The model** still receives the rendered text — nothing about the tool's
+  behavior in a session changes.
+- **A codemode script** receives the structured value: the answers with their
+  probabilities, the evidence behind them, and the cost of the call.
+
+`web_decide` returns:
+
+```jsonc
+{
+  "via": "sdk",              // or "none" when the request never ran
+  "count": 2,                // subjects answered
+  "costDollars": 0.014,      // total across the subjects
+  "errors": ["..."],         // present when the request was rejected
+  "runs": [
+    {
+      "id": "acme",
+      "query": "ACME Payments (https://acme.example.com) company",
+      "answers": {
+        "funding_stage": {
+          "type": "choice",         // "noul" | "choice" | "score" | "refusal" | "unknown"
+          "choice": "early",
+          "probabilities": { "seed": 0.03, "early": 0.88 },
+          "confidence": 0.88
+        }
+      },
+      "results": [{ "title": "...", "url": "...", "highlight": "..." }],
+      "costDollars": 0.007,
+      "warnings": [{ "code": "...", "path": "...", "message": "..." }],
+      "error": null
+    }
+  ]
+}
+```
+
+A request that fails is returned with `isError: true` and the same shape, so a
+script can read the error list instead of catching an exception.
 
 ## Usage
 
@@ -186,6 +253,7 @@ Verify they loaded with `pi list` (the local path should appear under packages).
 The model can then use these tools for queries like:
 - "Search for the latest React release" → `web_search`
 - "Is this company still operating, and how big is it?" → `web_decide`
+- "Qualify these twenty companies against our ICP" → `web_decide` with `subjects`
 - "Find documentation on Exa API" → `web_search`
 - "Read the contents of <url>" → `fetch_page`
 - "What's on the iDempiere REST API docs page?" → `fetch_page`

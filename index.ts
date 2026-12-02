@@ -33,6 +33,126 @@ type ExaCategory =
  */
 const NO_CONTENTS = { highlights: false } as unknown as ContentsOptions;
 
+/** A JSON-safe value: what a tool result's `structuredContent` may carry. */
+type JsonValue =
+	| string
+	| number
+	| boolean
+	| null
+	| JsonValue[]
+	| { [key: string]: JsonValue };
+
+/**
+ * Round-trip a value through JSON so it is safe to carry as structured
+ * content: no `undefined`, no class instances, nothing the result contract
+ * would reject.
+ */
+function toJson(value: unknown): JsonValue {
+	return JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
+}
+
+/** The answers of one subject, as JSON-safe values. */
+function toJsonAnswers(answers: Record<string, DecisionAnswer>): Record<string, JsonValue> {
+	const out: Record<string, JsonValue> = {};
+	for (const [name, answer] of Object.entries(answers)) {
+		out[name] = toJson(answer);
+	}
+	return out;
+}
+
+/** How many subjects one batch call may carry. Each subject is its own search. */
+const MAX_SUBJECTS = 10;
+
+/**
+ * The structured shapes the tools hand to programmatic callers. A tool that
+ * declares an `outputSchema` sets `structuredContent` on every path, so a
+ * script receives data instead of the rendered text.
+ */
+const viaSchema = Type.Union(
+	[Type.Literal("sdk"), Type.Literal("mcp-free"), Type.Literal("mcp-keyed")],
+	{ description: "Which path answered the call." },
+);
+
+const resultSummarySchema = Type.Object({
+	title: Type.String(),
+	url: Type.String(),
+});
+
+const searchOutputSchema = Type.Object({
+	query: Type.String(),
+	via: viaSchema,
+	count: Type.Number(),
+	filtersIgnored: Type.Boolean(),
+	results: Type.Array(resultSummarySchema),
+});
+
+const fetchPageOutputSchema = Type.Object({
+	urls: Type.Array(Type.String()),
+	via: viaSchema,
+	count: Type.Number(),
+	filtersIgnored: Type.Boolean(),
+	results: Type.Array(resultSummarySchema),
+});
+
+const decisionAnswerSchema = Type.Union(
+	[
+		Type.Object({ type: Type.Literal("noul"), noul: Type.Number() }),
+		Type.Object({
+			type: Type.Literal("choice"),
+			choice: Type.String(),
+			probabilities: Type.Record(Type.String(), Type.Number()),
+			confidence: Type.Number(),
+		}),
+		Type.Object({
+			type: Type.Literal("score"),
+			score: Type.Number(),
+			legend: Type.Record(Type.String(), Type.String()),
+			probabilities: Type.Record(Type.String(), Type.Number()),
+			confidence: Type.Number(),
+		}),
+		Type.Object({ type: Type.Literal("refusal") }),
+		Type.Object({
+			type: Type.Literal("unknown"),
+			raw: Type.Record(Type.String(), Type.Unknown()),
+		}),
+	],
+	{
+		description:
+			"One answer: a probability, a pick with probabilities, a score, or a refusal.",
+	},
+);
+
+const decisionRunSchema = Type.Object({
+	id: Type.String(),
+	query: Type.String(),
+	answers: Type.Record(Type.String(), decisionAnswerSchema),
+	results: Type.Array(
+		Type.Object({
+			title: Type.String(),
+			url: Type.String(),
+			highlight: Type.Union([Type.String(), Type.Null()]),
+		}),
+	),
+	costDollars: Type.Union([Type.Number(), Type.Null()]),
+	warnings: Type.Union(
+		[
+			Type.Array(
+				Type.Object({ code: Type.String(), path: Type.String(), message: Type.String() }),
+			),
+			Type.Null(),
+		],
+	),
+	error: Type.Union([Type.String(), Type.Null()]),
+});
+
+const decisionOutputSchema = Type.Object({
+	via: Type.Union([Type.Literal("sdk"), Type.Literal("none")]),
+	count: Type.Number(),
+	costDollars: Type.Optional(Type.Number()),
+	errors: Type.Optional(Type.Array(Type.String())),
+	runs: Type.Array(decisionRunSchema),
+});
+
 interface SearchResultItem {
 	title: string;
 	url: string;
@@ -60,10 +180,26 @@ interface DecisionQuestionInput {
 	criteria?: { true?: string; false?: string };
 }
 
+/** One subject of a batch: what to search, and what to call it. */
+interface SubjectInput {
+	id: string;
+	query: string;
+	/** Guidance for this subject only; overrides the shared decisionPrompt. */
+	decisionPrompt?: string;
+}
+
+/** The decision request as the tool accepts it. */
+interface DecisionRequest {
+	query?: string;
+	subjects?: SubjectInput[];
+	questions: DecisionQuestionInput[];
+	decisionPrompt?: string;
+}
+
 /** The details a decision call reports back. */
 interface DecisionDetails {
-	query: string;
 	via: "sdk" | "none";
+	query?: string;
 	count?: number;
 	answers?: Record<string, DecisionAnswer>;
 	results?: { title: string | null; url: string }[];
@@ -71,6 +207,7 @@ interface DecisionDetails {
 	warnings?: { code: string; path: string; message: string }[];
 	error?: string;
 	errors?: string[];
+	subjects?: { id: string; query: string }[];
 }
 
 /** The `getContents` options the fetch_page tool builds. */
@@ -389,11 +526,49 @@ function buildDecisions(
  * Check a decision request against the limits the Exa API enforces, so a
  * malformed request fails with a readable message instead of a 400.
  */
-function validateDecisionRequest(
-	questions: DecisionQuestionInput[],
-	decisionPrompt?: string,
-): string[] {
+function validateDecisionRequest(request: DecisionRequest): string[] {
 	const errors: string[] = [];
+	const questions = request.questions;
+	const decisionPrompt = request.decisionPrompt;
+
+	const hasQuery = Boolean(request.query?.trim());
+	const hasSubjects = Boolean(request.subjects?.length);
+
+	if (hasQuery && hasSubjects) {
+		errors.push("give either query or subjects, not both");
+	}
+	if (!hasQuery && !hasSubjects) {
+		errors.push("give query for one subject, or subjects for several");
+	}
+
+	if (hasSubjects) {
+		const subjects = request.subjects ?? [];
+		if (subjects.length > MAX_SUBJECTS) {
+			errors.push(
+				`subjects holds at most ${MAX_SUBJECTS} entries (got ${subjects.length})`,
+			);
+		}
+		const ids = new Set<string>();
+		for (const subject of subjects) {
+			if (!subject.id?.trim()) {
+				errors.push("every subject needs an id");
+			} else if (subject.id.length > 64) {
+				errors.push(`subject id "${subject.id}" is longer than 64 characters`);
+			}
+			if (ids.has(subject.id)) {
+				errors.push(`subject id "${subject.id}" is used twice`);
+			}
+			ids.add(subject.id);
+			if (!subject.query?.trim()) {
+				errors.push(`subject "${subject.id}" needs a query`);
+			}
+			if (subject.decisionPrompt && subject.decisionPrompt.length > 5000) {
+				errors.push(
+					`the decisionPrompt for subject "${subject.id}" is longer than 5000 characters`,
+				);
+			}
+		}
+	}
 
 	if (questions.length < 1 || questions.length > 100) {
 		errors.push(`questions must hold 1 to 100 entries (got ${questions.length})`);
@@ -516,6 +691,53 @@ function formatDecisionAnswer(name: string, answer: DecisionAnswer): string {
 	}
 }
 
+/** One subject's answers, the evidence behind them, and the outcome. */
+interface DecisionRun {
+	id: string;
+	query: string;
+	answers: Record<string, DecisionAnswer>;
+	results: { title: string; url: string; highlight?: string }[];
+	costDollars?: number;
+	warnings?: { code: string; path: string; message: string }[];
+	error?: string;
+}
+
+/**
+ * Render one subject's outcome. A single subject shows the excerpts its
+ * answers were drawn from; a batch keeps to titles and URLs so a long batch
+ * stays readable.
+ */
+function renderDecisionRun(run: DecisionRun, excerpts: boolean): string {
+	const sections: string[] = [];
+
+	const answerLines = Object.entries(run.answers).map(([name, answer]) =>
+		formatDecisionAnswer(name, answer),
+	);
+	sections.push(answerLines.length > 0 ? answerLines.join("\n") : "No answers were returned.");
+
+	if (run.error) {
+		sections.push(`Failed: ${run.error}`);
+	}
+
+	const evidence = run.results.map(
+		(r, i) =>
+			`${i + 1}. [${r.title}](${r.url})${excerpts && r.highlight ? `\n   ${r.highlight.slice(0, 300)}` : ""}`,
+	);
+	sections.push(
+		evidence.length > 0
+			? `Evidence (${evidence.length} result${evidence.length === 1 ? "" : "s"}):\n${evidence.join("\n")}`
+			: "No evidence was returned.",
+	);
+
+	if (run.warnings && run.warnings.length > 0) {
+		sections.push(
+			`Warnings:\n${run.warnings.map((w) => `- ${w.code} ${w.path}: ${w.message}`).join("\n")}`,
+		);
+	}
+
+	return sections.join("\n\n");
+}
+
 /** The search types the tools expose. */
 const searchTypeSchema = Type.Union(
 	[
@@ -595,6 +817,7 @@ const searchTool = defineTool({
 		),
 		...searchFilterProperties,
 	}),
+	outputSchema: searchOutputSchema,
 	async execute(toolCallId, params, signal) {
 		const apiKey = process.env.EXA_API_KEY;
 		const numResults = params.numResults ?? 5;
@@ -664,6 +887,13 @@ const searchTool = defineTool({
 					filtersIgnored: filtersIgnored || undefined,
 					results: [],
 				},
+				structuredContent: {
+					query: params.query,
+					via,
+					count: 0,
+					filtersIgnored: Boolean(filtersIgnored),
+					results: [],
+				},
 			};
 		}
 
@@ -684,6 +914,13 @@ const searchTool = defineTool({
 				count: results.length,
 				via,
 				filtersIgnored: filtersIgnored || undefined,
+				results: results.map((r) => ({ title: r.title, url: r.url })),
+			},
+			structuredContent: {
+				query: params.query,
+				via,
+				count: results.length,
+				filtersIgnored: Boolean(filtersIgnored),
 				results: results.map((r) => ({ title: r.title, url: r.url })),
 			},
 		};
@@ -742,6 +979,7 @@ const fetchPageTool = defineTool({
 			}),
 		),
 	}),
+	outputSchema: fetchPageOutputSchema,
 	async execute(toolCallId, params, signal) {
 		const apiKey = process.env.EXA_API_KEY;
 		const maxCharacters = params.maxCharacters ?? 5000;
@@ -803,6 +1041,13 @@ const fetchPageTool = defineTool({
 					filtersIgnored: filtersIgnored || undefined,
 					results: [],
 				},
+				structuredContent: {
+					urls: params.urls,
+					via,
+					count: 0,
+					filtersIgnored: Boolean(filtersIgnored),
+					results: [],
+				},
 			};
 		}
 
@@ -825,6 +1070,13 @@ const fetchPageTool = defineTool({
 				count: results.length,
 				via,
 				filtersIgnored: filtersIgnored || undefined,
+				results: results.map((r) => ({ title: r.title, url: r.url })),
+			},
+			structuredContent: {
+				urls: params.urls,
+				via,
+				count: results.length,
+				filtersIgnored: Boolean(filtersIgnored),
 				results: results.map((r) => ({ title: r.title, url: r.url })),
 			},
 		};
@@ -876,19 +1128,44 @@ const decideTool = defineTool({
 		"Ask structured questions about a web search and get typed answers with probabilities (Exa Decisions). " +
 		"Use this when the answer needs a judgment call — qualify a lead, triage a claim, verify an application, score a fit — " +
 		"rather than a fact to look up. Each answer carries a probability, so a threshold can separate a decision from a case for review. " +
+		"Pass subjects to ask the same questions of several subjects in one call; each subject is its own search, so each is billed separately. " +
 		"Requires EXA_API_KEY.",
 	promptSnippet: "Ask typed questions about search results and get answers with probabilities",
 	promptGuidelines: [
 		"Use web_decide when the answer needs a judgment (qualify, triage, verify, score) — web_search returns documents, web_decide returns probabilities.",
 		"Use web_decide with one call carrying up to 100 named questions, so the same questions are asked of every subject.",
+		"Use web_decide with a subjects array to ask the same questions of many subjects at once — one call, one answer set per subject.",
 		"Read web_decide probabilities as evidence strength: a spread-out answer or a refusal means the results do not cover the question.",
 		"Use fetch_page to read a page that web_decide surfaced when the full text is needed.",
 	],
 	parameters: Type.Object({
-		query: Type.String({
-			description:
-				"The search query that gathers the evidence the questions are answered from.",
-		}),
+		query: Type.Optional(
+			Type.String({
+				description:
+					"The search query that gathers the evidence the questions are answered from. Use this for one subject, or pass subjects to ask about several.",
+			}),
+		),
+		subjects: Type.Optional(
+			Type.Array(
+				Type.Object({
+					id: Type.String({
+						description:
+							"Label for this subject. The answers are keyed by it, so keep it short and unique.",
+					}),
+					query: Type.String({ description: "The search query for this subject." }),
+					decisionPrompt: Type.Optional(
+						Type.String({
+							description:
+								"Guidance for this subject only. It overrides the shared decisionPrompt, and is where to name the subject when two share a name.",
+						}),
+					),
+				}),
+				{
+					description:
+						"Ask the same questions of several subjects in one call. Each subject is its own search, so each is billed as its own search.",
+				},
+			),
+		),
 		questions: Type.Array(decisionQuestionSchema, {
 			description:
 				"The questions to answer about the search results: 1 to 100, each with a name, a type, and instructions.",
@@ -896,26 +1173,23 @@ const decideTool = defineTool({
 		decisionPrompt: Type.Optional(
 			Type.String({
 				description:
-					"Guidance applied to every question — which subject the questions are about, which sources count as evidence. Naming the subject by its website keeps answers about the right entity.",
+					"Guidance applied to every question — which subject the questions are about, which sources count as evidence. In a batch, name the subject in its own decisionPrompt when two subjects share a name.",
 			}),
 		),
 		numResults: Type.Optional(
 			Type.Number({
 				description:
-					"Number of results the answers are drawn from (default: 5, max: 20). More results mean more evidence.",
+					"Number of results the answers are drawn from, per subject (default: 5, max: 20). More results mean more evidence.",
 			}),
 		),
 		type: Type.Optional(searchTypeSchema),
 		...searchFilterProperties,
 	}),
+	outputSchema: decisionOutputSchema,
 	async execute(toolCallId, params, signal) {
 		const apiKey = process.env.EXA_API_KEY;
 		if (!apiKey) {
-			const details: DecisionDetails = {
-				query: params.query,
-				via: "none",
-				error: "missing EXA_API_KEY",
-			};
+			const details: DecisionDetails = { via: "none", error: "missing EXA_API_KEY" };
 			return {
 				content: [
 					{
@@ -924,12 +1198,19 @@ const decideTool = defineTool({
 					},
 				],
 				details,
+				structuredContent: {
+					via: "none",
+					count: 0,
+					errors: ["missing EXA_API_KEY"],
+					runs: [],
+				},
+				isError: true,
 			};
 		}
 
-		const errors = validateDecisionRequest(params.questions, params.decisionPrompt);
+		const errors = validateDecisionRequest(params);
 		if (errors.length > 0) {
-			const details: DecisionDetails = { query: params.query, via: "none", errors };
+			const details: DecisionDetails = { via: "none", errors };
 			return {
 				content: [
 					{
@@ -938,72 +1219,122 @@ const decideTool = defineTool({
 					},
 				],
 				details,
+				structuredContent: { via: "none", count: 0, errors, runs: [] },
+				isError: true,
 			};
 		}
 
-		// The answers come from the highlights of the top results, so the request
-		// asks for highlights and the response carries them back as evidence.
+		// One subject or many: every subject is one search, answered with the
+		// same questions.
+		const subjects: SubjectInput[] = params.subjects?.length
+			? params.subjects
+			: [{ id: params.query as string, query: params.query as string }];
+
 		const exa = new Exa(apiKey);
 		const numResults = Math.min(params.numResults ?? 5, 20);
-		const common = {
-			numResults,
-			includeDomains: params.domains,
-			excludeDomains: params.excludeDomains,
-			startPublishedDate: params.startDate,
-			endPublishedDate: params.endDate,
-			category: params.category as ExaCategory | undefined,
-			decisions: buildDecisions(params.questions, params.decisionPrompt),
-		};
-		const result =
-			params.type === "deep"
-				? await exa.search(
-						params.query,
-						{ ...common, type: "deep", contents: { highlights: true } },
-						{ signal },
-					)
-				: await exa.search(
-						params.query,
-						{ ...common, type: params.type ?? "auto", contents: { highlights: true } },
-						{ signal },
-					);
 
-		const answers = result.decisions?.answers ?? {};
-		const answerLines = Object.entries(answers).map(([name, answer]) =>
-			formatDecisionAnswer(name, answer),
+		// The answers come from the highlights of the top results, so the request
+		// asks for highlights and the response carries them back as evidence.
+		const runs: DecisionRun[] = await Promise.all(
+			subjects.map(async (subject): Promise<DecisionRun> => {
+				const decisionPrompt = subject.decisionPrompt ?? params.decisionPrompt;
+				const common = {
+					numResults,
+					includeDomains: params.domains,
+					excludeDomains: params.excludeDomains,
+					startPublishedDate: params.startDate,
+					endPublishedDate: params.endDate,
+					category: params.category as ExaCategory | undefined,
+					decisions: buildDecisions(params.questions, decisionPrompt),
+				};
+				try {
+					const result =
+						params.type === "deep"
+							? await exa.search(
+									subject.query,
+									{ ...common, type: "deep", contents: { highlights: true } },
+									{ signal },
+								)
+							: await exa.search(
+									subject.query,
+									{ ...common, type: params.type ?? "auto", contents: { highlights: true } },
+									{ signal },
+								);
+					return {
+						id: subject.id,
+						query: subject.query,
+						answers: result.decisions?.answers ?? {},
+						results: result.results.map((r) => ({
+							title: r.title ?? r.url,
+							url: r.url,
+							highlight: (r as { highlights?: string[] }).highlights?.[0],
+						})),
+						costDollars: result.costDollars?.total,
+						warnings: result.warnings,
+					};
+				} catch (error) {
+					// One subject failing must not sink the batch.
+					return {
+						id: subject.id,
+						query: subject.query,
+						answers: {},
+						results: [],
+						error: error instanceof Error ? error.message : String(error),
+					};
+				}
+			}),
 		);
 
-		const evidence = result.results.map((r, i) => {
-			const highlight = (r as { highlights?: string[] }).highlights?.[0];
-			return `${i + 1}. [${r.title ?? r.url}](${r.url})${highlight ? `\n   ${highlight.slice(0, 300)}` : ""}`;
-		});
+		const isBatch = Boolean(params.subjects?.length);
+		const totalCost = runs.reduce((total, run) => total + (run.costDollars ?? 0), 0);
 
-		const warnings = (result.warnings ?? []).map(
-			(warning) => `- ${warning.code} ${warning.path}: ${warning.message}`,
-		);
+		const content = isBatch
+			? [
+					`Decisions for ${runs.length} subject${runs.length === 1 ? "" : "s"}`,
+					runs
+						.map((run) => `## ${run.id} — ${run.query}\n\n${renderDecisionRun(run, false)}`)
+						.join("\n\n"),
+					`${runs.length} search${runs.length === 1 ? "" : "es"} at $${totalCost.toFixed(4)}.`,
+				].join("\n\n")
+			: [`Decisions for "${runs[0].query}"`, renderDecisionRun(runs[0], true)].join("\n\n");
 
-		const sections = [
-			`Decisions for "${params.query}"`,
-			answerLines.length > 0 ? answerLines.join("\n") : "No answers were returned.",
-			evidence.length > 0
-				? `Evidence (${evidence.length} result${evidence.length === 1 ? "" : "s"}):\n${evidence.join("\n")}`
-				: "No evidence was returned.",
-			warnings.length > 0 ? `Warnings:\n${warnings.join("\n")}` : "",
-		].filter(Boolean);
+		const details: DecisionDetails = isBatch
+			? {
+					via: "sdk",
+					count: runs.length,
+					costDollars: totalCost,
+					subjects: runs.map((run) => ({ id: run.id, query: run.query })),
+				}
+			: {
+					via: "sdk",
+					query: runs[0].query,
+					count: Object.keys(runs[0].answers).length,
+					answers: runs[0].answers,
+					results: runs[0].results.map((r) => ({ title: r.title, url: r.url })),
+					costDollars: runs[0].costDollars,
+					warnings: runs[0].warnings,
+				};
 
-		const details: DecisionDetails = {
-			query: params.query,
-			count: answerLines.length,
-			via: "sdk",
-			answers,
-			results: result.results.map((r) => ({ title: r.title ?? r.url, url: r.url })),
-			costDollars: result.costDollars?.total,
-			warnings: result.warnings,
+		const structuredContent = {
+			via: "sdk" as const,
+			count: runs.length,
+			costDollars: totalCost,
+			runs: runs.map((run) => ({
+				id: run.id,
+				query: run.query,
+				answers: toJsonAnswers(run.answers),
+				results: run.results.map((r) => ({
+					title: r.title,
+					url: r.url,
+					highlight: r.highlight ?? null,
+				})),
+				costDollars: run.costDollars ?? null,
+				warnings: run.warnings ?? null,
+				error: run.error ?? null,
+			})),
 		};
 
-		return {
-			content: [{ type: "text", text: sections.join("\n\n") }],
-			details,
-		};
+		return { content: [{ type: "text", text: content }], details, structuredContent };
 	},
 });
 

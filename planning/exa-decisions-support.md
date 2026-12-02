@@ -110,12 +110,55 @@ The tool therefore asks for no contents with `contents: { highlights: false }`:
 an object every SDK version passes through untouched, the same metadata-only
 result, and the same price as omitting the field.
 
+## Decision 8: Structured output for programmatic callers
 
+Each tool declares an `outputSchema` and sets `structuredContent` on every path,
+including the failure paths. Pi keeps the rendered text for the model and hands
+the structured value to programmatic callers — a codemode script receives the
+answers with their probabilities, the evidence, and the cost, instead of a
+string to parse.
+
+Two things follow from pi's contract and shaped the implementation:
+
+- `structuredContent` must be JSON-safe, so the payload carries `null` rather
+  than an absent key, and the answers go through a JSON round trip. The schema
+  says the same, so what a script is told matches what it gets.
+- A failure that still carries data is returned with `isError: true` instead of
+  thrown: the model sees an error, and a script still receives the payload with
+  the error list in it.
+
+The model-facing path is untouched — the tool's text is what the model reads, and
+the structured value is never sent to it.
+
+## Decision 9: One call for many subjects
+
+Exa answers questions about one search, so qualifying twenty prospects with one
+question set costs twenty searches and, before this, twenty tool calls — twenty
+turns of the model reading twenty near-identical answers.
+
+`web_decide` now takes `subjects`: an array of `{ id, query, decisionPrompt? }`.
+The question set, the filters, and the search type are shared; each subject is
+its own search, run concurrently, and answered separately. The result keeps one
+shape for both modes — a list of runs — so a script has a single code path
+whether the call named one subject or ten.
+
+Two decisions inside that:
+
+- **A subject's own `decisionPrompt` overrides the shared one.** The shared
+  prompt cannot name every subject, and naming the subject is what keeps an
+  answer about the right entity when two share a name.
+- **One subject failing does not sink the batch.** Each run carries its own
+  error, so a single bad query still leaves the other answers standing.
+
+A batch is capped at ten subjects per call: past that, the cost of one call
+gets surprising enough that the caller should ask for what it needs.
+
+## Files changed
 
 | File | Change |
 |------|--------|
-| `index.ts` | Added `web_decide`; adapted `web_search` and `fetch_page` to exa-js 2.x; added `objective`; dropped the dead `snippet` mapping |
-| `README.md` | Documented the third tool, its question shape and limits, and the SDK 2.x behavior |
+| `index.ts` | Added `web_decide`; adapted `web_search` and `fetch_page` to exa-js 2.x; added `objective`; dropped the dead `snippet` mapping; later: structured output on all three tools and batch mode on `web_decide` |
+| `README.md` | Documented the third tool, its question shape and limits, the SDK 2.x behavior, structured output, and batch mode |
 | `package.json` | `exa-js` 2.x; pi and typebox as dev dependencies for the typecheck; `typecheck` and `smoke` scripts |
 | `tsconfig.json` | New — the extension was never typechecked against the SDK's types |
 | `smoke-test.ts` | New — exercises each tool against the live API |
