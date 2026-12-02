@@ -1,13 +1,26 @@
 import Exa from "exa-js";
-import { defineTool } from "@mariozechner/pi-coding-agent";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import type { DecisionAnswer, Decisions, DecisionQuestion } from "exa-js";
+import { defineTool } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 // Exa hosts a public MCP server that accepts unauthenticated requests.
 // When no EXA_API_KEY is provided we fall back to it (rate-limited but free).
 // When a key is provided it is passed as a query param for proper quota/billing.
 // This mirrors how opencode obtains "free" Exa search.
+//
+// Exa Decisions (the `decisions` parameter on /search) is not served by that
+// MCP endpoint, so the decisions tool needs a key of its own.
 const EXA_MCP_BASE = "https://mcp.exa.ai/mcp";
+
+/** The content categories the Exa API accepts. */
+type ExaCategory =
+	| "company"
+	| "publication"
+	| "news"
+	| "personal site"
+	| "financial report"
+	| "people";
 
 interface SearchResultItem {
 	title: string;
@@ -23,6 +36,40 @@ interface ContentResultItem {
 	summary?: string;
 }
 
+/** A decision question as the tool accepts it. */
+interface DecisionQuestionInput {
+	name: string;
+	type: "noul" | "choice" | "score";
+	instructions: string;
+	/** For `choice` questions: the options and when each one applies. */
+	options?: { option: string; when: string }[];
+	/** For `score` questions: the ordered levels, lowest first. */
+	levels?: string[];
+	/** For `noul` questions: what makes the statement true and what makes it false. */
+	criteria?: { true?: string; false?: string };
+}
+
+/** The details a decision call reports back. */
+interface DecisionDetails {
+	query: string;
+	via: "sdk" | "none";
+	count?: number;
+	answers?: Record<string, DecisionAnswer>;
+	results?: { title: string | null; url: string }[];
+	costDollars?: number;
+	warnings?: { code: string; path: string; message: string }[];
+	error?: string;
+	errors?: string[];
+}
+
+/** The `getContents` options the fetch_page tool builds. */
+interface ContentsOptionsInput {
+	text: { maxCharacters: number; includeHtmlTags?: boolean };
+	highlights?: { query: string };
+	subpages?: number;
+	subpageTarget?: string[];
+}
+
 /**
  * Call the hosted Exa MCP endpoint (the free, no-key path).
  * Sends a JSON-RPC tools/call for `web_search_exa` and parses the
@@ -31,6 +78,7 @@ interface ContentResultItem {
 async function searchViaMcp(
 	query: string,
 	numResults: number,
+	objective: string | undefined,
 	apiKey: string | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<SearchResultItem[]> {
@@ -53,6 +101,7 @@ async function searchViaMcp(
 					type: "auto",
 					numResults,
 					livecrawl: "fallback",
+					...(objective ? { objective } : {}),
 				},
 			},
 		}),
@@ -220,12 +269,12 @@ function parseExaTextContents(text: string): ContentResultItem[] {
 					.filter((r) => r.url);
 			}
 		} catch {
-			// fall through to text parsing
+			// fall through
 		}
 	}
 
 	// Fall back to parsing the readable text block(s). MediaWiki-style responses
-	// emit a "title / URL / page chrome" header followed by a blank line and the
+	// emit a "title / URL: / page chrome" header followed by a blank line and the
 	// actual content (which may itself start with a `# Heading` and contains no
 	// repeated URL). Older responses (and the web_search tool) emit one
 	// `Title: / URL: / Content:` block per result.
@@ -277,6 +326,235 @@ function parseExaTextContents(text: string): ContentResultItem[] {
 	return results;
 }
 
+/**
+ * Map the tool's question shape onto the Exa `decisions` payload.
+ * A `choice` question carries its options as a record of option name to
+ * "when this option applies"; a `score` question carries its levels as an
+ * ordered array; a `noul` question may carry true/false criteria.
+ */
+function buildDecisions(
+	questions: DecisionQuestionInput[],
+	decisionPrompt?: string,
+): Decisions {
+	const mapped: Record<string, DecisionQuestion> = {};
+
+	for (const question of questions) {
+		if (question.type === "choice") {
+			const criteria: Record<string, string> = {};
+			for (const option of question.options ?? []) {
+				criteria[option.option] = option.when;
+			}
+			mapped[question.name] = {
+				type: "choice",
+				instructions: question.instructions,
+				criteria,
+			};
+		} else if (question.type === "score") {
+			mapped[question.name] = {
+				type: "score",
+				instructions: question.instructions,
+				criteria: question.levels ?? [],
+			};
+		} else {
+			const isTrue = question.criteria?.true;
+			const isFalse = question.criteria?.false;
+			mapped[question.name] =
+				isTrue && isFalse
+					? {
+							type: "noul",
+							instructions: question.instructions,
+							criteria: { true: isTrue, false: isFalse },
+						}
+					: { type: "noul", instructions: question.instructions };
+		}
+	}
+
+	return decisionPrompt
+		? { decisionPrompt, questions: mapped }
+		: { questions: mapped };
+}
+
+/**
+ * Check a decision request against the limits the Exa API enforces, so a
+ * malformed request fails with a readable message instead of a 400.
+ */
+function validateDecisionRequest(
+	questions: DecisionQuestionInput[],
+	decisionPrompt?: string,
+): string[] {
+	const errors: string[] = [];
+
+	if (questions.length < 1 || questions.length > 100) {
+		errors.push(`questions must hold 1 to 100 entries (got ${questions.length})`);
+	}
+
+	const names = new Set<string>();
+	let questionText = 0;
+
+	for (const question of questions) {
+		if (!/^[A-Za-z0-9_-]{1,64}$/.test(question.name)) {
+			errors.push(
+				`question name "${question.name}" must be 1 to 64 letters, digits, underscores or hyphens`,
+			);
+		}
+		if (names.has(question.name)) {
+			errors.push(`question name "${question.name}" is used twice`);
+		}
+		names.add(question.name);
+
+		if (!question.instructions?.trim()) {
+			errors.push(`question "${question.name}" needs instructions`);
+		}
+
+		if (question.type === "choice") {
+			const options = question.options ?? [];
+			if (options.length < 2 || options.length > 255) {
+				errors.push(
+					`choice question "${question.name}" needs 2 to 255 options (got ${options.length})`,
+				);
+			}
+			const optionNames = new Set<string>();
+			for (const option of options) {
+				if (!option.option?.trim()) {
+					errors.push(`choice question "${question.name}" has an option with no name`);
+				}
+				if (optionNames.has(option.option)) {
+					errors.push(
+						`choice question "${question.name}" repeats the option "${option.option}"`,
+					);
+				}
+				optionNames.add(option.option);
+				if (!option.when?.trim()) {
+					errors.push(
+						`choice question "${question.name}" option "${option.option}" needs a description of when it applies`,
+					);
+				}
+			}
+			questionText += question.instructions?.length ?? 0;
+			questionText += options.reduce(
+				(total, option) => total + (option.option?.length ?? 0) + (option.when?.length ?? 0),
+				0,
+			);
+		} else if (question.type === "score") {
+			const levels = question.levels ?? [];
+			if (levels.length < 2 || levels.length > 10) {
+				errors.push(
+					`score question "${question.name}" needs 2 to 10 levels, lowest first (got ${levels.length})`,
+				);
+			}
+			for (const level of levels) {
+				if (!level?.trim()) {
+					errors.push(`score question "${question.name}" has an empty level`);
+				}
+			}
+			questionText += question.instructions?.length ?? 0;
+			questionText += levels.reduce((total, level) => total + (level?.length ?? 0), 0);
+		} else {
+			const isTrue = question.criteria?.true;
+			const isFalse = question.criteria?.false;
+			if ((isTrue && !isFalse) || (!isTrue && isFalse)) {
+				errors.push(
+					`noul question "${question.name}" needs both criteria.true and criteria.false, or neither`,
+				);
+			}
+			questionText += question.instructions?.length ?? 0;
+			questionText += (isTrue?.length ?? 0) + (isFalse?.length ?? 0);
+		}
+
+		questionText += question.name.length;
+	}
+
+	if (decisionPrompt && decisionPrompt.length > 5000) {
+		errors.push(`decisionPrompt is limited to 5000 characters (got ${decisionPrompt.length})`);
+	}
+	if (questionText > 15000) {
+		errors.push(
+			`the questions together are limited to 15000 characters (got ${questionText})`,
+		);
+	}
+
+	return errors;
+}
+
+/**
+ * Render one decision answer. The probability is the point of the answer, so
+ * it is shown next to the answer itself, with the full spread underneath.
+ */
+function formatDecisionAnswer(name: string, answer: DecisionAnswer): string {
+	switch (answer.type) {
+		case "noul":
+			return `${name}: ${answer.noul} (probability the statement is true)`;
+		case "choice": {
+			const top = answer.probabilities[answer.choice] ?? 0;
+			const spread = Object.entries(answer.probabilities)
+				.map(([option, probability]) => `${option} ${probability}`)
+				.join(" | ");
+			return `${name}: ${answer.choice} (probability ${top}, confidence ${answer.confidence})\n   ${spread}`;
+		}
+		case "score": {
+			const levels = Object.entries(answer.probabilities)
+				.map(([level, probability]) => `${level} "${answer.legend[level] ?? ""}" ${probability}`)
+				.join(" | ");
+			const highest = Object.keys(answer.probabilities).length - 1;
+			return `${name}: ${answer.score} of ${highest} (confidence ${answer.confidence})\n   ${levels}`;
+		}
+		case "refusal":
+			return `${name}: refused - the search results do not cover this question`;
+		default:
+			return `${name}: ${JSON.stringify((answer as { raw: unknown }).raw)}`;
+	}
+}
+
+/** The search types the tools expose. */
+const searchTypeSchema = Type.Union(
+	[
+		Type.Literal("auto"),
+		Type.Literal("lite"),
+		Type.Literal("deep"),
+		Type.Literal("keyword"),
+		Type.Literal("neural"),
+		Type.Literal("hybrid"),
+	],
+	{
+		description:
+			"Search type: 'auto' (default), 'lite' (low cost), 'deep' (iterative research), 'keyword' (exact match), 'neural' (semantic), or 'hybrid'.",
+	},
+);
+
+/** The filters both search tools accept. */
+const searchFilterProperties = {
+	domains: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Restrict results to these domains (e.g. ['nytimes.com', 'reuters.com']). Requires EXA_API_KEY; ignored on the free path.",
+		}),
+	),
+	excludeDomains: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Exclude results from these domains. Requires EXA_API_KEY; ignored on the free path.",
+		}),
+	),
+	startDate: Type.Optional(
+		Type.String({
+			description:
+				"ISO date (YYYY-MM-DD). Only return results published on or after this date. Requires EXA_API_KEY; ignored on the free path.",
+		}),
+	),
+	endDate: Type.Optional(
+		Type.String({
+			description:
+				"ISO date (YYYY-MM-DD). Only return results published on or before this date. Requires EXA_API_KEY; ignored on the free path.",
+		}),
+	),
+	category: Type.Optional(
+		Type.String({
+			description:
+				"Exa content category to focus on ('company', 'publication', 'news', 'personal site', 'financial report', 'people'). Requires EXA_API_KEY; ignored on the free path.",
+		}),
+	),
+};
+
 const searchTool = defineTool({
 	name: "web_search",
 	label: "Web Search",
@@ -285,52 +563,26 @@ const searchTool = defineTool({
 	promptSnippet: "Search the web",
 	promptGuidelines: [
 		"Use web_search for factual queries, recent events, or verifying current information.",
-		"Synthesize results into a coherent answer rather than just listing links.",
-		"Use domains / excludeDomains to focus on authoritative or relevant sources (requires EXA_API_KEY; ignored on the free path).",
-		"Use startDate / endDate for news and research queries to avoid stale results (requires EXA_API_KEY; ignored on the free path).",
-		"Use category (e.g. 'news', 'company', 'github', 'research paper') to bias results toward a specific content type (requires EXA_API_KEY; ignored on the free path).",
+		"Synthesize web_search results into a coherent answer rather than just listing links.",
+		"Use web_search domains / excludeDomains to focus on authoritative or relevant sources (requires EXA_API_KEY; ignored on the free path).",
+		"Use web_search startDate / endDate for news and research queries to avoid stale results (requires EXA_API_KEY; ignored on the free path).",
+		"Use web_search category (e.g. 'news', 'company', 'publication') to bias results toward a specific content type (requires EXA_API_KEY; ignored on the free path).",
 		"After web_search surfaces a promising URL, call fetch_page to read its full content rather than running curl in the bash tool.",
+		"Use web_decide instead of web_search when the question needs a judgment call rather than a fact to look up.",
 	],
 	parameters: Type.Object({
 		query: Type.String({ description: "The search query" }),
 		numResults: Type.Optional(
 			Type.Number({ description: "Maximum number of results to return (default: 5, max: 100)" }),
 		),
-		type: Type.Optional(
-			Type.Union([Type.Literal("auto"), Type.Literal("keyword"), Type.Literal("neural")], {
-				description: "Search type: 'auto' (default), 'keyword' (exact match), or 'neural' (semantic)",
-			}),
-		),
-		domains: Type.Optional(
-			Type.Array(Type.String(), {
-				description:
-					"Restrict results to these domains (e.g. ['nytimes.com', 'reuters.com']). Requires EXA_API_KEY; ignored on the free path.",
-			}),
-		),
-		excludeDomains: Type.Optional(
-			Type.Array(Type.String(), {
-				description:
-					"Exclude results from these domains. Requires EXA_API_KEY; ignored on the free path.",
-			}),
-		),
-		startDate: Type.Optional(
+		type: Type.Optional(searchTypeSchema),
+		objective: Type.Optional(
 			Type.String({
 				description:
-					"ISO date (YYYY-MM-DD). Only return results published on or after this date. Requires EXA_API_KEY; ignored on the free path.",
+					"What this search turn should achieve: which documents should rank first, which to exclude, and what to pull from them. Requires EXA_API_KEY; ignored on the free path.",
 			}),
 		),
-		endDate: Type.Optional(
-			Type.String({
-				description:
-					"ISO date (YYYY-MM-DD). Only return results published on or before this date. Requires EXA_API_KEY; ignored on the free path.",
-			}),
-		),
-		category: Type.Optional(
-			Type.String({
-				description:
-					"Exa content category to focus on (e.g. 'news', 'company', 'github', 'research paper', 'pdf', 'tweet', 'personal site', 'linkedin profile', 'financial report'). Requires EXA_API_KEY; ignored on the free path.",
-			}),
-		),
+		...searchFilterProperties,
 	}),
 	async execute(toolCallId, params, signal) {
 		const apiKey = process.env.EXA_API_KEY;
@@ -349,37 +601,45 @@ const searchTool = defineTool({
 		const filtersIgnored = !apiKey && filterParamsUsed;
 
 		if (apiKey) {
-			// Authenticated path via the official SDK.
+			// Authenticated path via the official SDK. `contents: false` keeps the
+			// request to titles and URLs; fetch_page reads the pages themselves.
 			const exa = new Exa(apiKey);
-			const result = await exa.search(params.query, {
+			const common = {
 				numResults,
-				type: params.type ?? "auto",
 				includeDomains: params.domains,
 				excludeDomains: params.excludeDomains,
 				startPublishedDate: params.startDate,
 				endPublishedDate: params.endDate,
-				category: params.category as
-					| "company"
-					| "research paper"
-					| "news"
-					| "pdf"
-					| "github"
-					| "tweet"
-					| "personal site"
-					| "linkedin profile"
-					| "financial report"
-					| undefined,
-			});
+				category: params.category as ExaCategory | undefined,
+				objective: params.objective,
+			};
+			const result =
+				params.type === "deep"
+					? await exa.search(
+							params.query,
+							{ ...common, type: "deep", contents: false },
+							{ signal },
+						)
+					: await exa.search(
+							params.query,
+							{ ...common, type: params.type ?? "auto", contents: false },
+							{ signal },
+						);
 			results = (result.results ?? []).map((r) => ({
 				title: r.title ?? r.url,
 				url: r.url,
-				snippet: (r as { snippet?: string }).snippet,
 			}));
 			via = "sdk";
 		} else {
 			// Free path: Exa's public hosted MCP endpoint, no API key required.
 			// Filter parameters are not supported by the hosted MCP tool.
-			results = await searchViaMcp(params.query, numResults, undefined, signal);
+			results = await searchViaMcp(
+				params.query,
+				numResults,
+				params.objective,
+				undefined,
+				signal,
+			);
 			via = "mcp-free";
 		}
 
@@ -431,8 +691,8 @@ const fetchPageTool = defineTool({
 	promptGuidelines: [
 		"Use fetch_page to read the content of a specific URL rather than running curl in the bash tool — it handles JS-rendered pages, bot-detection, and PDF extraction server-side.",
 		"Batch multiple URLs into a single fetch_page call when you need content from several pages.",
-		"Set maxCharacters lower (e.g. 2000) for quick reads, higher (10000+) for full article extraction.",
-		"Pass a highlights query to extract only the parts of a page relevant to a specific question (EXA_API_KEY only).",
+		"Set fetch_page maxCharacters lower (e.g. 2000) for quick reads, higher (10000+) for full article extraction.",
+		"Pass a fetch_page highlights query to extract only the parts of a page relevant to a specific question (EXA_API_KEY only).",
 	],
 	parameters: Type.Object({
 		urls: Type.Array(Type.String(), {
@@ -488,12 +748,7 @@ const fetchPageTool = defineTool({
 			const textOptions: { maxCharacters: number; includeHtmlTags?: boolean } = {
 				maxCharacters,
 			};
-			const sdkOptions: {
-				text: { maxCharacters: number; includeHtmlTags?: boolean };
-				highlights?: { query: string };
-				subpages?: number;
-				subpageTarget?: string[];
-			} = { text: textOptions };
+			const sdkOptions: ContentsOptionsInput = { text: textOptions };
 
 			if (params.highlights?.query) {
 				sdkOptions.highlights = { query: params.highlights.query };
@@ -505,7 +760,7 @@ const fetchPageTool = defineTool({
 				sdkOptions.subpageTarget = params.subpageTarget;
 			}
 
-			const response = await exa.getContents(params.urls, sdkOptions);
+			const response = await exa.getContents(params.urls, sdkOptions, { signal });
 			// The SearchResult<T> conditional type from the SDK does not surface
 			// the contents-derived fields (highlights, summary) when the options
 			// object includes `| undefined`; the data is present at runtime, so
@@ -565,7 +820,184 @@ const fetchPageTool = defineTool({
 	},
 });
 
+const decisionQuestionSchema = Type.Object({
+	name: Type.String({
+		description:
+			"Identifier for the question, echoed back with its answer (letters, digits, underscores, hyphens; up to 64 characters).",
+	}),
+	type: Type.Union(
+		[Type.Literal("noul"), Type.Literal("choice"), Type.Literal("score")],
+		{
+			description:
+				"'noul' for a yes/no statement, 'choice' for a pick among named options, 'score' for a rating on ordered levels.",
+		},
+	),
+	instructions: Type.String({ description: "The question, in plain language." }),
+	options: Type.Optional(
+		Type.Array(
+			Type.Object({
+				option: Type.String({ description: "The option label, as it appears in the answer." }),
+				when: Type.String({ description: "When this option applies." }),
+			}),
+			{ description: "For a 'choice' question: 2 to 255 options." },
+		),
+	),
+	levels: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "For a 'score' question: 2 to 10 level descriptions, lowest first.",
+		}),
+	),
+	criteria: Type.Optional(
+		Type.Object(
+			{
+				true: Type.Optional(Type.String({ description: "When the statement is true." })),
+				false: Type.Optional(Type.String({ description: "When the statement is false." })),
+			},
+			{ description: "For a 'noul' question: what makes the statement true and false. Optional." },
+		),
+	),
+});
+
+const decideTool = defineTool({
+	name: "web_decide",
+	label: "Web Decide",
+	description:
+		"Ask structured questions about a web search and get typed answers with probabilities (Exa Decisions). " +
+		"Use this when the answer needs a judgment call — qualify a lead, triage a claim, verify an application, score a fit — " +
+		"rather than a fact to look up. Each answer carries a probability, so a threshold can separate a decision from a case for review. " +
+		"Requires EXA_API_KEY.",
+	promptSnippet: "Ask typed questions about search results and get answers with probabilities",
+	promptGuidelines: [
+		"Use web_decide when the answer needs a judgment (qualify, triage, verify, score) — web_search returns documents, web_decide returns probabilities.",
+		"Use web_decide with one call carrying up to 100 named questions, so the same questions are asked of every subject.",
+		"Read web_decide probabilities as evidence strength: a spread-out answer or a refusal means the results do not cover the question.",
+		"Use fetch_page to read a page that web_decide surfaced when the full text is needed.",
+	],
+	parameters: Type.Object({
+		query: Type.String({
+			description:
+				"The search query that gathers the evidence the questions are answered from.",
+		}),
+		questions: Type.Array(decisionQuestionSchema, {
+			description:
+				"The questions to answer about the search results: 1 to 100, each with a name, a type, and instructions.",
+		}),
+		decisionPrompt: Type.Optional(
+			Type.String({
+				description:
+					"Guidance applied to every question — which subject the questions are about, which sources count as evidence. Naming the subject by its website keeps answers about the right entity.",
+			}),
+		),
+		numResults: Type.Optional(
+			Type.Number({
+				description:
+					"Number of results the answers are drawn from (default: 5, max: 20). More results mean more evidence.",
+			}),
+		),
+		type: Type.Optional(searchTypeSchema),
+		...searchFilterProperties,
+	}),
+	async execute(toolCallId, params, signal) {
+		const apiKey = process.env.EXA_API_KEY;
+		if (!apiKey) {
+			const details: DecisionDetails = {
+				query: params.query,
+				via: "none",
+				error: "missing EXA_API_KEY",
+			};
+			return {
+				content: [
+					{
+						type: "text",
+						text: "Exa Decisions needs an EXA_API_KEY. The free hosted MCP endpoint cannot answer decisions.",
+					},
+				],
+				details,
+			};
+		}
+
+		const errors = validateDecisionRequest(params.questions, params.decisionPrompt);
+		if (errors.length > 0) {
+			const details: DecisionDetails = { query: params.query, via: "none", errors };
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Fix the decision request:\n${errors.map((error) => `- ${error}`).join("\n")}`,
+					},
+				],
+				details,
+			};
+		}
+
+		// The answers come from the highlights of the top results, so the request
+		// asks for highlights and the response carries them back as evidence.
+		const exa = new Exa(apiKey);
+		const numResults = Math.min(params.numResults ?? 5, 20);
+		const common = {
+			numResults,
+			includeDomains: params.domains,
+			excludeDomains: params.excludeDomains,
+			startPublishedDate: params.startDate,
+			endPublishedDate: params.endDate,
+			category: params.category as ExaCategory | undefined,
+			decisions: buildDecisions(params.questions, params.decisionPrompt),
+		};
+		const result =
+			params.type === "deep"
+				? await exa.search(
+						params.query,
+						{ ...common, type: "deep", contents: { highlights: true } },
+						{ signal },
+					)
+				: await exa.search(
+						params.query,
+						{ ...common, type: params.type ?? "auto", contents: { highlights: true } },
+						{ signal },
+					);
+
+		const answers = result.decisions?.answers ?? {};
+		const answerLines = Object.entries(answers).map(([name, answer]) =>
+			formatDecisionAnswer(name, answer),
+		);
+
+		const evidence = result.results.map((r, i) => {
+			const highlight = (r as { highlights?: string[] }).highlights?.[0];
+			return `${i + 1}. [${r.title ?? r.url}](${r.url})${highlight ? `\n   ${highlight.slice(0, 300)}` : ""}`;
+		});
+
+		const warnings = (result.warnings ?? []).map(
+			(warning) => `- ${warning.code} ${warning.path}: ${warning.message}`,
+		);
+
+		const sections = [
+			`Decisions for "${params.query}"`,
+			answerLines.length > 0 ? answerLines.join("\n") : "No answers were returned.",
+			evidence.length > 0
+				? `Evidence (${evidence.length} result${evidence.length === 1 ? "" : "s"}):\n${evidence.join("\n")}`
+				: "No evidence was returned.",
+			warnings.length > 0 ? `Warnings:\n${warnings.join("\n")}` : "",
+		].filter(Boolean);
+
+		const details: DecisionDetails = {
+			query: params.query,
+			count: answerLines.length,
+			via: "sdk",
+			answers,
+			results: result.results.map((r) => ({ title: r.title ?? r.url, url: r.url })),
+			costDollars: result.costDollars?.total,
+			warnings: result.warnings,
+		};
+
+		return {
+			content: [{ type: "text", text: sections.join("\n\n") }],
+			details,
+		};
+	},
+});
+
 export default (pi: ExtensionAPI) => {
 	pi.registerTool(searchTool);
 	pi.registerTool(fetchPageTool);
+	pi.registerTool(decideTool);
 };

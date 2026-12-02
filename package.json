@@ -1,10 +1,20 @@
 {
 	"name": "pi-exa-search",
-	"version": "1.0.0",
-	"description": "Exa web search extension for pi coding agent",
+	"version": "2.0.0",
+	"description": "Exa web search, page fetch, and decisions extension for the pi coding agent",
 	"main": "index.js",
 	"type": "module",
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"smoke": "node smoke-test.ts"
+	},
 	"dependencies": {
-		"exa-js": "^1.0.0"
+		"exa-js": "^2.30.0"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "1.7.0",
+		"@types/node": "^26.6.11",
+		"typebox": "1.3.27",
+		"typescript": "^7.0.2"
 	}
 }
